@@ -77,6 +77,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[0].sound_index, 0)
         self.assertEqual(updates[-1].halves, 1)
 
+    def test_webrtc_processor_tracks_dabs_and_drains_sounds(self):
+        frames = [p * [1, 0.6] for _, p in motion(pose(ARMS_DOWN), pose(LEFT_DAB), 0.2, hold=0.4)]
+        results = [SimpleNamespace(pose_landmarks=[self.landmarks(p)]) for p in frames]
+        closed = []
+        landmarker = SimpleNamespace(
+            detect_for_video=lambda _img, _ts, it=iter(results): next(it),
+            close=lambda: closed.append(True),
+        )
+        processor = tracking.WebRtcDabProcessor(b"model")
+        processor.configure(3.0, 2.0, True)
+        image = np.zeros((720, 1280, 3), np.uint8)
+        with patch.object(tracking, "create_landmarker", return_value=landmarker), \
+             patch.dict(sys.modules, {
+                 "mediapipe": SimpleNamespace(Image=lambda **kw: kw, ImageFormat=SimpleNamespace(SRGB=1)),
+             }):
+            for idx in range(len(results)):
+                out = processor.process_bgr(image, now=idx / 60)
+                self.assertEqual(out.shape, (720, 1280, 3))
+
+        snap = processor.snapshot()
+        self.assertEqual(snap["dabs"], 1)
+        self.assertEqual(snap["sounds"], [0])
+        self.assertEqual(processor.snapshot()["sounds"], [])
+        processor.reset()
+        self.assertEqual(processor.snapshot()["dabs"], 0)
+        processor.close()
+        self.assertEqual(closed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

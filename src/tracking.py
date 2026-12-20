@@ -1,6 +1,7 @@
 """MediaPipe pose tracking, frame annotation, and HUSS pop animations."""
 from dataclasses import dataclass
 import random
+import threading
 import time
 import urllib.request
 
@@ -183,7 +184,7 @@ def describe(event):
 @dataclass
 class FrameUpdate:
     """Processed frame and updated session telemetry for Streamlit rendering."""
-    rgb_frame: np.ndarray
+    frame: np.ndarray
     event: DabEvent | None
     sound_index: int | None
     status: str
@@ -192,6 +193,10 @@ class FrameUpdate:
     halves: int
     best: float
     fps: float
+
+    @property
+    def rgb_frame(self):
+        return self.frame
 
 
 class DabTrackerSession:
@@ -209,7 +214,24 @@ class DabTrackerSession:
         self.fps = 0.0
         self.previous = None
 
-    def process_frame(self, picture, landmarker, now=None):
+    def configure(self, min_speed=None, half_min_speed=None, debug=None):
+        """Update detection thresholds and debug overlay flag without resetting state."""
+        if min_speed is not None:
+            self.detector.min_speed = min_speed
+        if half_min_speed is not None:
+            self.detector.half_min_speed = half_min_speed
+        if debug is not None:
+            self.debug = debug
+
+    def reset(self):
+        """Reset counters and active overlays."""
+        self.dabs = 0
+        self.halves = 0
+        self.best = 0.0
+        self.pops = []
+        self.slow_dab = None
+
+    def process_frame(self, picture, landmarker, now=None, output_color="RGB"):
         """Detect pose landmarks, update dab state, draw HUD, and return FrameUpdate."""
         import mediapipe as mp
 
@@ -294,9 +316,9 @@ class DabTrackerSession:
                 scale=0.44,
             )
 
-        rgb_out = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        out = frame if output_color == "BGR" else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         return FrameUpdate(
-            rgb_frame=rgb_out,
+            frame=out,
             event=event,
             sound_index=sound_index,
             status=status,
@@ -306,3 +328,70 @@ class DabTrackerSession:
             best=self.best,
             fps=self.fps,
         )
+
+
+def format_event(event):
+    """Format a DabEvent as a Markdown-friendly log entry."""
+    summary = describe(event).lower()
+    if event.kind == "slow":
+        return f"Slow dab: {summary}"
+    prefix = "**DAB!**" if event.kind == "dab" else "**HALF DAB!**"
+    return f"{prefix} {summary}"
+
+
+class WebRtcDabProcessor:
+    """Thread-safe processor for WebRTC video frames and UI telemetry polling."""
+
+    def __init__(self, model_bytes, min_speed=3.0, half_min_speed=2.0, debug=False, max_events=12):
+        self._model_bytes = model_bytes
+        self._landmarker = None
+        self._lock = threading.Lock()
+        self._session = DabTrackerSession(min_speed=min_speed, half_min_speed=half_min_speed, debug=debug)
+        self._status = "READY"
+        self._events = []
+        self._pending_sounds = []
+        self._max_events = max_events
+
+    def configure(self, min_speed, half_min_speed, debug):
+        with self._lock:
+            self._session.configure(min_speed=min_speed, half_min_speed=half_min_speed, debug=debug)
+
+    def reset(self):
+        with self._lock:
+            self._session.reset()
+            self._events.clear()
+            self._pending_sounds.clear()
+
+    def process_bgr(self, picture, now=None):
+        """Process one BGR frame from a WebRTC video callback and return annotated BGR."""
+        with self._lock:
+            if self._landmarker is None:
+                self._landmarker = create_landmarker(self._model_bytes)
+            update = self._session.process_frame(picture, self._landmarker, now=now, output_color="BGR")
+            self._status = update.status
+            if update.event is not None:
+                self._events.insert(0, format_event(update.event))
+                del self._events[self._max_events:]
+                if update.sound_index is not None:
+                    self._pending_sounds.append(update.sound_index)
+            return update.frame
+
+    def snapshot(self):
+        """Return latest counters/events and pop any queued sound indices."""
+        with self._lock:
+            sounds = list(self._pending_sounds)
+            self._pending_sounds.clear()
+            return {
+                "dabs": self._session.dabs,
+                "halves": self._session.halves,
+                "best": self._session.best,
+                "status": self._status,
+                "events": list(self._events),
+                "sounds": sounds,
+            }
+
+    def close(self):
+        with self._lock:
+            if self._landmarker is not None:
+                self._landmarker.close()
+                self._landmarker = None
